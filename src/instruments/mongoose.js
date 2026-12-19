@@ -67,7 +67,8 @@ const resolveOperation = (ctx) => {
 };
 
 const isInsertManyContext = (ctx) =>
-    ctx && (ctx.modelName || typeof ctx.insertMany === 'function' || (ctx.prototype && ctx.prototype.$isMongooseDocument));
+    ctx &&
+    (ctx.modelName || typeof ctx.insertMany === 'function' || (ctx.prototype && ctx.prototype.$isMongooseDocument));
 
 /**
  * Mongoose schema plugin that tracks query and aggregation latencies, counts, errors, and slow queries.

@@ -481,7 +481,8 @@ class BackPressureSampler {
                         if (cur.high > prev.high) this.#memEventsHighCounter.inc(cur.high - prev.high);
                         if (cur.max > prev.max) this.#memEventsMaxCounter.inc(cur.max - prev.max);
                         if (cur.oom > prev.oom) this.#memEventsOomCounter.inc(cur.oom - prev.oom);
-                        if (cur.oom_kill > prev.oom_kill) this.#memEventsOomKillCounter.inc(cur.oom_kill - prev.oom_kill);
+                        if (cur.oom_kill > prev.oom_kill)
+                            this.#memEventsOomKillCounter.inc(cur.oom_kill - prev.oom_kill);
                     }
                     this.#memEventsPrev = cur;
                 } catch {}
@@ -504,7 +505,9 @@ class BackPressureSampler {
                             this.#cpuThrottledCounter.inc(curCpu.nr_throttled - prevCpu.nr_throttled);
                         }
                         if (curCpu.throttled_usec > prevCpu.throttled_usec) {
-                            this.#cpuThrottledSecondsCounter.inc((curCpu.throttled_usec - prevCpu.throttled_usec) / 1e6);
+                            this.#cpuThrottledSecondsCounter.inc(
+                                (curCpu.throttled_usec - prevCpu.throttled_usec) / 1e6
+                            );
                         }
                     }
                     this.#cpuThrottledPrev = curCpu;

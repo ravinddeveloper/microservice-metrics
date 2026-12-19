@@ -55,7 +55,11 @@ const shouldTrackStart = (method, endpoint) => {
     if (config.endpointDenylist.length > 0 && config.endpointDenylist.includes(key)) {
         return false;
     }
-    if (config.endpointAllowlist.length > 0 && !hasParameterizedAllowlist() && !config.endpointAllowlist.includes(key)) {
+    if (
+        config.endpointAllowlist.length > 0 &&
+        !hasParameterizedAllowlist() &&
+        !config.endpointAllowlist.includes(key)
+    ) {
         return false;
     }
     return true;
