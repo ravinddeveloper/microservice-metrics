@@ -27,96 +27,120 @@ const wrapChannel = (channel) => {
     const originalPublish = channel.publish.bind(channel);
     const originalSendToQueue = channel.sendToQueue.bind(channel);
     const originalConsume = channel.consume.bind(channel);
+    const channelConsumers = new Map();
 
-    channel.publish = (exchange, routingKey, content, options) => {
+    const recordPublishSuccess = (labels, start) => {
+        const duration = Number(process.hrtime.bigint() - start) / 1e9;
+        rabbitmqPublished.inc(labels);
+        rabbitmqPublishDuration.observe(labels, duration);
+    };
+
+    const recordPublishError = (exchangeLabel, err) => {
+        rabbitmqPublishErrors.inc(
+            sanitizeLabels({
+                exchange: exchangeLabel,
+                error_type: err?.name || 'Error',
+            })
+        );
+    };
+
+    channel.publish = (exchange, routingKey, content, options, callback) => {
         const start = process.hrtime.bigint();
-        const labels = sanitizeLabels({ exchange: exchange || 'default', routing_key: routingKey || '' });
+        const exchangeLabel = exchange || 'default';
+        const labels = sanitizeLabels({ exchange: exchangeLabel, routing_key: routingKey || '' });
+        let wrappedCallback = callback;
+        if (typeof callback === 'function') {
+            wrappedCallback = (err, ok) => {
+                if (err) {
+                    recordPublishError(exchangeLabel, err);
+                } else {
+                    recordPublishSuccess(labels, start);
+                }
+                callback(err, ok);
+            };
+        }
         try {
-            const result = originalPublish(exchange, routingKey, content, options);
+            const result =
+                typeof wrappedCallback === 'function'
+                    ? originalPublish(exchange, routingKey, content, options, wrappedCallback)
+                    : originalPublish(exchange, routingKey, content, options);
+
+            if (typeof wrappedCallback === 'function') {
+                return result;
+            }
 
             if (result && typeof result.then === 'function') {
                 return result
                     .then((res) => {
-                        const duration = Number(process.hrtime.bigint() - start) / 1e9;
-                        rabbitmqPublished.inc(labels);
-                        rabbitmqPublishDuration.observe(labels, duration);
+                        recordPublishSuccess(labels, start);
                         return res;
                     })
                     .catch((err) => {
-                        rabbitmqPublishErrors.inc(
-                            sanitizeLabels({
-                                exchange: exchange || 'default',
-                                error_type: err.name || 'Error',
-                            })
-                        );
+                        recordPublishError(exchangeLabel, err);
                         throw err;
                     });
             }
 
-            const duration = Number(process.hrtime.bigint() - start) / 1e9;
-            rabbitmqPublished.inc(labels);
-            rabbitmqPublishDuration.observe(labels, duration);
+            recordPublishSuccess(labels, start);
             return result;
         } catch (err) {
-            rabbitmqPublishErrors.inc(
-                sanitizeLabels({
-                    exchange: exchange || 'default',
-                    error_type: err.name || 'Error',
-                })
-            );
+            recordPublishError(exchangeLabel, err);
             throw err;
         }
     };
 
-    channel.sendToQueue = (queue, content, options) => {
+    channel.sendToQueue = (queue, content, options, callback) => {
         const start = process.hrtime.bigint();
         const labels = sanitizeLabels({ exchange: '', routing_key: queue || '' });
+        let wrappedCallback = callback;
+        if (typeof callback === 'function') {
+            wrappedCallback = (err, ok) => {
+                if (err) {
+                    recordPublishError('', err);
+                } else {
+                    recordPublishSuccess(labels, start);
+                }
+                callback(err, ok);
+            };
+        }
 
         try {
-            const result = originalSendToQueue(queue, content, options);
+            const result =
+                typeof wrappedCallback === 'function'
+                    ? originalSendToQueue(queue, content, options, wrappedCallback)
+                    : originalSendToQueue(queue, content, options);
+
+            if (typeof wrappedCallback === 'function') {
+                return result;
+            }
 
             if (result && typeof result.then === 'function') {
                 return result
                     .then((res) => {
-                        const duration = Number(process.hrtime.bigint() - start) / 1e9;
-                        rabbitmqPublished.inc(labels);
-                        rabbitmqPublishDuration.observe(labels, duration);
+                        recordPublishSuccess(labels, start);
                         return res;
                     })
                     .catch((err) => {
-                        rabbitmqPublishErrors.inc(
-                            sanitizeLabels({
-                                exchange: '',
-                                error_type: err.name || 'Error',
-                            })
-                        );
+                        recordPublishError('', err);
                         throw err;
                     });
             }
 
-            const duration = Number(process.hrtime.bigint() - start) / 1e9;
-            rabbitmqPublished.inc(labels);
-            rabbitmqPublishDuration.observe(labels, duration);
+            recordPublishSuccess(labels, start);
             return result;
         } catch (err) {
-            rabbitmqPublishErrors.inc(
-                sanitizeLabels({
-                    exchange: '',
-                    error_type: err.name || 'Error',
-                })
-            );
+            recordPublishError('', err);
             throw err;
         }
     };
 
     channel.consume = (queue, handler, options) => {
-        const queueLabels = sanitizeLabels({ queue: queue || 'unknown' });
+        const queueKey = queue || 'unknown';
+        const queueLabels = sanitizeLabels({ queue: queueKey });
         try {
             rabbitmqActiveConsumers.inc(queueLabels);
-            if (!consumerCounts.has(queue)) {
-                consumerCounts.set(queue, 0);
-            }
-            consumerCounts.set(queue, consumerCounts.get(queue) + 1);
+            channelConsumers.set(queueKey, (channelConsumers.get(queueKey) || 0) + 1);
+            consumerCounts.set(queueKey, (consumerCounts.get(queueKey) || 0) + 1);
         } catch (e) {}
 
         const wrappedHandler = async (msg) => {
@@ -126,11 +150,9 @@ const wrapChannel = (channel) => {
 
             const start = process.hrtime.bigint();
             let failed = false;
-            let isRedelivery = false;
 
             try {
                 if (msg.fields && msg.fields.redelivered) {
-                    isRedelivery = true;
                     try {
                         rabbitmqRedeliveries.inc(queueLabels);
                     } catch (e) {}
@@ -142,7 +164,7 @@ const wrapChannel = (channel) => {
                 try {
                     rabbitmqConsumeErrors.inc(
                         sanitizeLabels({
-                            queue: queue || 'unknown',
+                            queue: queueKey,
                             error_type: err?.name || err?.code || 'Error',
                         })
                     );
@@ -164,25 +186,34 @@ const wrapChannel = (channel) => {
 
         return originalConsume(queue, wrappedHandler, options);
     };
-    channel.on('error', (err) => {
-        rabbitmqChannelErrors.inc(
-            sanitizeLabels({
-                error_type: err?.name || 'Error',
-            })
-        );
-    });
+
+    if (typeof channel.emit === 'function') {
+        const origEmit = channel.emit;
+        channel.emit = function (event, ...eventArgs) {
+            if (event === 'error') {
+                const err = eventArgs[0];
+                try {
+                    rabbitmqChannelErrors.inc(
+                        sanitizeLabels({
+                            error_type: err?.name || 'Error',
+                        })
+                    );
+                } catch (e) {}
+            }
+            return origEmit.apply(this, [event, ...eventArgs]);
+        };
+    }
 
     channel.once('close', () => {
         try {
-            if (channel._consumingQueues) {
-                channel._consumingQueues.forEach((queue) => {
-                    const labels = sanitizeLabels({ queue });
-                    rabbitmqActiveConsumers.dec(labels);
-                    if (consumerCounts.has(queue)) {
-                        consumerCounts.set(queue, Math.max(0, consumerCounts.get(queue) - 1));
-                    }
-                });
-            }
+            channelConsumers.forEach((count, queueKey) => {
+                const labels = sanitizeLabels({ queue: queueKey });
+                rabbitmqActiveConsumers.dec(labels, count);
+                if (consumerCounts.has(queueKey)) {
+                    consumerCounts.set(queueKey, Math.max(0, consumerCounts.get(queueKey) - count));
+                }
+            });
+            channelConsumers.clear();
         } catch (e) {}
     });
 
@@ -222,7 +253,16 @@ const wrapConnection = (connection) => {
         connection.on('connect', () => updateConnectionState(1));
         connection.on('disconnect', () => updateConnectionState(0));
         connection.on('close', () => updateConnectionState(0));
-        connection.on('error', () => updateConnectionState(0));
+    }
+
+    if (typeof connection.emit === 'function') {
+        const origEmit = connection.emit;
+        connection.emit = function (event, ...eventArgs) {
+            if (event === 'error') {
+                updateConnectionState(0);
+            }
+            return origEmit.apply(this, [event, ...eventArgs]);
+        };
     }
 
     return connection;

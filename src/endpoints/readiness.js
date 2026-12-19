@@ -1,4 +1,27 @@
+import client from 'prom-client';
+import { registry, defaultLabelValues } from '../metrics.js';
 import { sendJson } from '../utils/framework.js';
+
+const { Gauge, Histogram } = client;
+
+const readinessCheckStatus =
+    registry.getSingleMetric('readiness_check_status') ||
+    new Gauge({
+        name: 'readiness_check_status',
+        help: 'Latest readiness check status (1 = ready, 0 = failing)',
+        labelNames: ['name', 'service_name', 'environment', 'instance'],
+        registers: [registry],
+    });
+
+const readinessCheckDurationSeconds =
+    registry.getSingleMetric('readiness_check_duration_seconds') ||
+    new Histogram({
+        name: 'readiness_check_duration_seconds',
+        help: 'Duration of readiness check executions in seconds',
+        labelNames: ['name', 'service_name', 'environment', 'instance'],
+        buckets: [0.005, 0.01, 0.05, 0.1, 0.5, 1, 2, 5],
+        registers: [registry],
+    });
 
 const readinessChecks = [];
 let _isReady = true;
@@ -82,17 +105,23 @@ const readinessHandler = () => {
         await Promise.all(
             readinessChecks.map(async ({ name, check, timeoutMs }) => {
                 let timer;
+                const start = process.hrtime.bigint();
+                const labels = { name, ...defaultLabelValues };
                 try {
                     const timeoutPromise = new Promise((_, reject) => {
                         timer = setTimeout(() => reject(new Error(`Check timed out after ${timeoutMs}ms`)), timeoutMs);
                     });
                     await Promise.race([check(), timeoutPromise]);
                     checkResults[name] = 'ok';
+                    readinessCheckStatus.set(labels, 1);
                 } catch (err) {
                     failing.push(name);
                     checkResults[name] = err instanceof Error ? err.message : String(err);
+                    readinessCheckStatus.set(labels, 0);
                 } finally {
                     clearTimeout(timer);
+                    const durationSeconds = Number(process.hrtime.bigint() - start) / 1e9;
+                    readinessCheckDurationSeconds.observe(labels, durationSeconds);
                 }
             })
         );

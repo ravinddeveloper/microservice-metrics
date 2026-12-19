@@ -30,6 +30,7 @@ class BackPressureSampler {
     #overloaded = false;
     #lastReason = null;
     #episodeRejections = 0;
+    #episodeStartedAt = null;
     #cleanTickCount = 0;
 
     #containerMemoryPercent = 0;
@@ -41,11 +42,19 @@ class BackPressureSampler {
     #cgroupLimitPath = null;
     #cgroupStatPath = null;
     #cgroupEventsPath = null;
+    #cgroupCpuStatPath = null;
+    #cpuThrottledPrev = null;
 
     #timer = null;
     #memTimer = null;
 
     #episodeHistogram = null;
+    #episodeDurationHistogram = null;
+    #rejectionsCounter = null;
+    #triggersCounter = null;
+    #reasonGauge = null;
+    #cpuThrottledCounter = null;
+    #cpuThrottledSecondsCounter = null;
 
     #cpuGauge = null;
     #heapGauge = null;
@@ -73,7 +82,7 @@ class BackPressureSampler {
     #memEventsMaxCounter = null;
     #memEventsOomCounter = null;
     #memEventsOomKillCounter = null;
-    #memEventsPrev = { high: 0, max: 0, oom: 0, oom_kill: 0 };
+    #memEventsPrev = null;
 
     constructor(cfg = {}) {
         this.#cpuThreshold = cfg.cpuThreshold ?? 85;
@@ -98,6 +107,58 @@ class BackPressureSampler {
                     'Requests rejected per overload episode — observed once when the episode ends. ' +
                     'Absent/zero when no overload episode has completed yet.',
                 buckets: [1, 50, 100, 250, 500, 1000],
+                registers: [registry],
+            });
+
+        this.#episodeDurationHistogram =
+            registry.getSingleMetric('back_pressure_episode_duration_seconds') ||
+            new Histogram({
+                name: 'back_pressure_episode_duration_seconds',
+                help: 'Duration of completed overload episodes in seconds',
+                buckets: [1, 5, 10, 30, 60, 120, 300, 600],
+                registers: [registry],
+            });
+
+        this.#rejectionsCounter =
+            registry.getSingleMetric('back_pressure_rejections_total') ||
+            new client.Counter({
+                name: 'back_pressure_rejections_total',
+                help: 'Total HTTP requests rejected with 429 due to back pressure (live counter)',
+                labelNames: ['reason'],
+                registers: [registry],
+            });
+
+        this.#triggersCounter =
+            registry.getSingleMetric('back_pressure_triggers_total') ||
+            new client.Counter({
+                name: 'back_pressure_triggers_total',
+                help: 'Total times back pressure entered overload or changed breach reason',
+                labelNames: ['reason'],
+                registers: [registry],
+            });
+
+        this.#reasonGauge =
+            registry.getSingleMetric('back_pressure_reason') ||
+            new Gauge({
+                name: 'back_pressure_reason',
+                help: 'Active back pressure breach reason (1 for active reason)',
+                labelNames: ['reason'],
+                registers: [registry],
+            });
+
+        this.#cpuThrottledCounter =
+            registry.getSingleMetric('container_cpu_throttled_total') ||
+            new client.Counter({
+                name: 'container_cpu_throttled_total',
+                help: 'Cumulative cgroup v2 CPU throttling periods (nr_throttled deltas)',
+                registers: [registry],
+            });
+
+        this.#cpuThrottledSecondsCounter =
+            registry.getSingleMetric('container_cpu_throttled_seconds_total') ||
+            new client.Counter({
+                name: 'container_cpu_throttled_seconds_total',
+                help: 'Cumulative cgroup v2 CPU throttled time in seconds (throttled_usec deltas)',
                 registers: [registry],
             });
 
@@ -362,11 +423,13 @@ class BackPressureSampler {
                     this.#cgroupLimitPath = '/sys/fs/cgroup/memory.max';
                     this.#cgroupStatPath = '/sys/fs/cgroup/memory.stat';
                     this.#cgroupEventsPath = '/sys/fs/cgroup/memory.events';
+                    this.#cgroupCpuStatPath = '/sys/fs/cgroup/cpu.stat';
                 } catch {
                     this.#cgroupUsagePath = '/sys/fs/cgroup/memory/memory.usage_in_bytes';
                     this.#cgroupLimitPath = '/sys/fs/cgroup/memory/memory.limit_in_bytes';
                     this.#cgroupStatPath = '/sys/fs/cgroup/memory/memory.stat';
                     this.#cgroupEventsPath = null;
+                    this.#cgroupCpuStatPath = null;
                 }
             }
 
@@ -387,7 +450,7 @@ class BackPressureSampler {
             let inactiveFile = 0n;
             try {
                 const statContent = await fs.readFile(this.#cgroupStatPath, 'utf8');
-                const match = statContent.match(/^inactive_file\s+(\d+)$/m);
+                const match = statContent.match(/^(?:total_)?inactive_file\s+(\d+)$/m);
                 if (match) inactiveFile = BigInt(match[1]);
             } catch {}
 
@@ -414,11 +477,37 @@ class BackPressureSampler {
                         oom_kill: parse('oom_kill'),
                     };
                     const prev = this.#memEventsPrev;
-                    if (cur.high > prev.high) this.#memEventsHighCounter.inc(cur.high - prev.high);
-                    if (cur.max > prev.max) this.#memEventsMaxCounter.inc(cur.max - prev.max);
-                    if (cur.oom > prev.oom) this.#memEventsOomCounter.inc(cur.oom - prev.oom);
-                    if (cur.oom_kill > prev.oom_kill) this.#memEventsOomKillCounter.inc(cur.oom_kill - prev.oom_kill);
+                    if (prev) {
+                        if (cur.high > prev.high) this.#memEventsHighCounter.inc(cur.high - prev.high);
+                        if (cur.max > prev.max) this.#memEventsMaxCounter.inc(cur.max - prev.max);
+                        if (cur.oom > prev.oom) this.#memEventsOomCounter.inc(cur.oom - prev.oom);
+                        if (cur.oom_kill > prev.oom_kill) this.#memEventsOomKillCounter.inc(cur.oom_kill - prev.oom_kill);
+                    }
                     this.#memEventsPrev = cur;
+                } catch {}
+            }
+
+            if (this.#cgroupCpuStatPath) {
+                try {
+                    const cpuStat = await fs.readFile(this.#cgroupCpuStatPath, 'utf8');
+                    const parseCpu = (key) => {
+                        const m = cpuStat.match(new RegExp(`^${key}\\s+(\\d+)$`, 'm'));
+                        return m ? Number(m[1]) : 0;
+                    };
+                    const curCpu = {
+                        nr_throttled: parseCpu('nr_throttled'),
+                        throttled_usec: parseCpu('throttled_usec'),
+                    };
+                    const prevCpu = this.#cpuThrottledPrev;
+                    if (prevCpu) {
+                        if (curCpu.nr_throttled > prevCpu.nr_throttled) {
+                            this.#cpuThrottledCounter.inc(curCpu.nr_throttled - prevCpu.nr_throttled);
+                        }
+                        if (curCpu.throttled_usec > prevCpu.throttled_usec) {
+                            this.#cpuThrottledSecondsCounter.inc((curCpu.throttled_usec - prevCpu.throttled_usec) / 1e6);
+                        }
+                    }
+                    this.#cpuThrottledPrev = curCpu;
                 } catch {}
             }
         } catch (err) {
@@ -505,7 +594,17 @@ class BackPressureSampler {
             breachReason = 'BP_06_P95';
         }
 
+        const prevReason = this.#lastReason;
+
         if (breachReason) {
+            if (!wasOverloaded) {
+                this.#episodeStartedAt = performance.now();
+            }
+            if (!wasOverloaded || breachReason !== prevReason) {
+                this.#triggersCounter.inc({ reason: breachReason });
+                this.#reasonGauge.reset();
+                this.#reasonGauge.set({ reason: breachReason }, 1);
+            }
             this.#overloaded = true;
             this.#lastReason = breachReason;
             this.#cleanTickCount = 0;
@@ -523,6 +622,12 @@ class BackPressureSampler {
         }
 
         if (wasOverloaded && !this.#overloaded) {
+            this.#reasonGauge.reset();
+            if (this.#episodeStartedAt !== null) {
+                const durationSec = Math.max(0, (performance.now() - this.#episodeStartedAt) / 1000);
+                this.#episodeDurationHistogram.observe(durationSec);
+                this.#episodeStartedAt = null;
+            }
             if (this.#episodeRejections > 0) {
                 this.#episodeHistogram.observe(this.#episodeRejections);
             }
@@ -532,8 +637,9 @@ class BackPressureSampler {
         this.#overloadedGauge.set(this.#overloaded ? 1 : 0);
     }
 
-    incRejected() {
+    incRejected(reason = 'unknown') {
         this.#episodeRejections++;
+        this.#rejectionsCounter?.inc({ reason: reason || 'unknown' });
     }
     get overloaded() {
         return this.#overloaded;
@@ -560,6 +666,9 @@ class BackPressureSampler {
 }
 
 let _sampler = null;
+let _p95LatencyEnabled = false;
+const isP95LatencyEnabled = () => _p95LatencyEnabled;
+
 const startBackPressure = (cfg = {}) => {
     if (_sampler) {
         console.warn(
@@ -570,6 +679,7 @@ const startBackPressure = (cfg = {}) => {
     }
     const mergedCfg = { ...config.backPressure, ...cfg };
     if (!mergedCfg.enabled) return;
+    _p95LatencyEnabled = Boolean(mergedCfg.p95LatencyEnabled);
     _sampler = new BackPressureSampler(mergedCfg);
     _sampler.warmup().catch((err) => {
         console.warn('startBackPressure warmup failed:', err instanceof Error ? err.message : String(err));
@@ -579,6 +689,7 @@ const startBackPressure = (cfg = {}) => {
 const stopBackPressure = () => {
     _sampler?.stop();
     _sampler = null;
+    _p95LatencyEnabled = false;
 };
 
 const backPressureMiddleware = (cfg = {}) => {
@@ -591,6 +702,7 @@ const backPressureMiddleware = (cfg = {}) => {
     }
 
     if (!_sampler) {
+        _p95LatencyEnabled = Boolean(mergedCfg.p95LatencyEnabled);
         _sampler = new BackPressureSampler(mergedCfg);
         _sampler.warmup().catch((err) => {
             console.warn('Backpressure sampler warmup failed:', err instanceof Error ? err.message : String(err));
@@ -604,7 +716,7 @@ const backPressureMiddleware = (cfg = {}) => {
 
     const exempt = mergedCfg.exemptPaths?.length ? new Set([...EXEMPT_PATHS, ...mergedCfg.exemptPaths]) : EXEMPT_PATHS;
     const isExempt = (path) => {
-        if (!path) return false;
+        if (typeof path !== 'string' || !path) return false;
         // Probe and metrics endpoints are unconditionally exempt from load shedding
         if (
             path === '/health' ||
@@ -630,7 +742,8 @@ const backPressureMiddleware = (cfg = {}) => {
         }
 
         if (_sampler?.overloaded) {
-            _sampler.incRejected();
+            const reason = _sampler.reason ?? 'overload';
+            _sampler.incRejected(reason);
             if (typeof res?.setHeader === 'function') {
                 res.setHeader('Retry-After', '5');
             }
@@ -638,7 +751,7 @@ const backPressureMiddleware = (cfg = {}) => {
                 statusCode: 429,
                 error: 'Too Many Requests',
                 message: 'Server cannot accept more work temporarily',
-                reason: _sampler.reason ?? 'overload',
+                reason,
             });
         }
 
@@ -646,4 +759,4 @@ const backPressureMiddleware = (cfg = {}) => {
     };
 };
 
-export { backPressureMiddleware, stopBackPressure, startBackPressure };
+export { backPressureMiddleware, stopBackPressure, startBackPressure, isP95LatencyEnabled };

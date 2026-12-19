@@ -73,8 +73,6 @@ export interface ObservabilityOptions {
     metricsToReset?: (string | { name: string; reset: () => void })[];
     metricsNotToReset?: (string | { name: string })[];
     resetScheduler?: string;
-    vmMonitoring?: boolean;
-    debuggingMetrics?: boolean;
 }
 
 export interface ReadinessCheck {
@@ -170,6 +168,7 @@ export function createHistogram(options: { name: string; help: string; labelName
 export function createSummary(options: { name: string; help: string; labelNames?: string[]; percentiles?: number[]; maxAgeSeconds?: number; ageBuckets?: number; registers?: Registry[] }): Summary<string>;
 
 export function getClusterMetrics(): Promise<string>;
+export const mongooseConnectionState: Gauge<string>;
 
 // Endpoints & Probes
 export function healthHandler(customPayload?: Record<string, any>): (reqOrCtx: any, resOrReply?: any) => void;

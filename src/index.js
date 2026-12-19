@@ -31,6 +31,7 @@ export {
     httpSloViolationsTotal,
     dependencyRequestDuration,
     dependencyFailuresTotal,
+    mongooseConnectionState,
 } from './metrics.js';
 
 /**

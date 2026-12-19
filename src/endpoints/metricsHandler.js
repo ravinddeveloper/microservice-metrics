@@ -1,9 +1,58 @@
+import client from 'prom-client';
 import { registry, metricsPayloadSizeBytes, defaultLabelValues, getClusterMetrics } from '../metrics.js';
 import config from '../config.js';
 import { sendText, sendJson, sendHtml, getRequestHeaders, getRequestQuery } from '../utils/framework.js';
 import { analyzeMetrics } from '../dashboard/analyzer.js';
 import { renderMetricsDashboard } from '../dashboard/renderDashboard.js';
 import { getGrafanaDashboardJson } from '../dashboard/grafanaTemplate.js';
+
+const { Histogram, Counter } = client;
+
+const metricsScrapeDurationSeconds =
+    registry.getSingleMetric('metrics_scrape_duration_seconds') ||
+    new Histogram({
+        name: 'metrics_scrape_duration_seconds',
+        help: 'Duration of /metrics scrape serialization in seconds',
+        labelNames: ['service_name', 'environment', 'instance'],
+        buckets: [0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 5],
+        registers: [registry],
+    });
+
+const metricsScrapeErrorsTotal =
+    registry.getSingleMetric('metrics_scrape_errors_total') ||
+    new Counter({
+        name: 'metrics_scrape_errors_total',
+        help: 'Total errors while generating the /metrics response',
+        labelNames: ['service_name', 'environment', 'instance'],
+        registers: [registry],
+    });
+
+const PRESERVED_STATE_GAUGES = new Set([
+    'http_requests_in_flight',
+    'http_active_connections',
+    'http_client_active_connections',
+    'rabbitmq_active_consumers',
+    'rabbitmq_connection_state',
+    'redis_connection_state',
+    'mongoose_connection_state',
+    'circuit_breaker_open',
+    'back_pressure_overloaded',
+    'back_pressure_reason',
+    'back_pressure_active_requests',
+    'readiness_check_status',
+]);
+
+const resetNonStateMetrics = () => {
+    const excludeNames = new Set([
+        ...PRESERVED_STATE_GAUGES,
+        ...(config.metricsNotToReset || []).map((m) => (typeof m === 'string' ? m : m.name)),
+    ]);
+    registry.getMetricsAsArray().forEach((metric) => {
+        if (!excludeNames.has(metric.name) && typeof metric.reset === 'function') {
+            metric.reset();
+        }
+    });
+};
 
 /**
  * Universal Prometheus scrape endpoint handler.
@@ -100,10 +149,15 @@ const metricsHandler = (options = {}) => {
             }
 
             // 4. Default / Raw Prometheus exposition
+            const scrapeStart = process.hrtime.bigint();
             const metricsText = await registry.metrics();
             const bytes = Buffer.byteLength(metricsText, 'utf8');
 
             metricsPayloadSizeBytes.set(defaultLabelValues, bytes);
+            metricsScrapeDurationSeconds.observe(
+                defaultLabelValues,
+                Number(process.hrtime.bigint() - scrapeStart) / 1e9
+            );
 
             const contentType = registry.contentType;
             sendText(reqOrCtx, resOrReply, 200, metricsText, contentType);
@@ -112,14 +166,10 @@ const metricsHandler = (options = {}) => {
                 config.resetAfterScrape ||
                 (config.maxMetricsSizeMb && bytes / (1024 * 1024) > config.maxMetricsSizeMb)
             ) {
-                const excludeNames = (config.metricsNotToReset || []).map((m) => (typeof m === 'string' ? m : m.name));
-                registry.getMetricsAsArray().forEach((metric) => {
-                    if (!excludeNames.includes(metric.name) && typeof metric.reset === 'function') {
-                        metric.reset();
-                    }
-                });
+                resetNonStateMetrics();
             }
         } catch (err) {
+            metricsScrapeErrorsTotal.inc(defaultLabelValues);
             sendText(reqOrCtx, resOrReply, 500, err instanceof Error ? err.message : String(err));
         }
     };
@@ -134,7 +184,7 @@ const metricsHandler = (options = {}) => {
 const resetMetricsHandler = () => {
     return (reqOrCtx, resOrReply) => {
         try {
-            registry.resetMetrics();
+            resetNonStateMetrics();
             sendJson(reqOrCtx, resOrReply, 200, { message: 'Metrics reset successfully' });
         } catch (err) {
             sendText(reqOrCtx, resOrReply, 500, err instanceof Error ? err.message : String(err));

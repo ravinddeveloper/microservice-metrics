@@ -2,14 +2,21 @@ import { unhandledRejectionsTotal, uncaughtExceptionsTotal, defaultLabelValues }
 
 let _registered = false;
 
+const classifyReason = (reason) => {
+    if (reason === null || reason === undefined) return 'unknown';
+    if (typeof reason === 'object' && typeof reason.name === 'string' && reason.name) {
+        return reason.name;
+    }
+    return typeof reason;
+};
+
 export const initDebuggingMetrics = () => {
     if (_registered) return;
     _registered = true;
 
     process.on('unhandledRejection', (reason) => {
-        const rawReason = reason?.message || reason?.toString() || 'unknown';
         unhandledRejectionsTotal.inc({
-            reason: rawReason.slice(0, 150),
+            reason: classifyReason(reason),
             ...defaultLabelValues,
         });
     });

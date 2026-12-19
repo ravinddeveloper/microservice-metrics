@@ -140,6 +140,13 @@ const mongooseReconnectsTotal = new Counter({
     registers: [registry],
 });
 
+const mongooseConnectionState = new Gauge({
+    name: 'mongoose_connection_state',
+    help: 'Mongoose connection readyState (0=disconnected, 1=connected, 2=connecting, 3=disconnecting)',
+    labelNames: [...DEFAULT_LABELS],
+    registers: [registry],
+});
+
 const mongooseSlowQueriesGauge = new Gauge({
     name: 'mongoose_slow_query_duration_seconds',
     help: 'Top 10 slowest Mongoose queries (duration in seconds)',
@@ -498,7 +505,7 @@ const redisCacheMisses = new Counter({
 const redisConnectionErrors = new Counter({
     name: 'redis_connection_errors_total',
     help: 'Total Redis connection errors',
-    labelNames: ['error_type', ...DEFAULT_LABELS],
+    labelNames: ['error_type', 'command', ...DEFAULT_LABELS],
     registers: [registry],
 });
 
@@ -532,11 +539,18 @@ const redisConnectionState = new Gauge({
  * @param {string[]|object[]} [metricsNotToReset=[]]
  * @param {string} [resetScheduler='0 0 * * *']
  */
+const _instrumentedMongooseInstances = new WeakSet();
+const _instrumentedMongooseConnections = new WeakSet();
+
 async function initMetrics(options = {}) {
     Object.assign(config, {
         ...(options || {}),
-        endpointAllowlist: [...config.endpointAllowlist, ...(options?.endpointAllowlist || [])],
-        endpointDenylist: [...config.endpointDenylist, ...(options?.endpointDenylist || [])],
+        endpointAllowlist: Array.isArray(options?.endpointAllowlist)
+            ? [...options.endpointAllowlist]
+            : [...config.endpointAllowlist],
+        endpointDenylist: Array.isArray(options?.endpointDenylist)
+            ? [...options.endpointDenylist]
+            : [...config.endpointDenylist],
         mongo: { ...config.mongo, ...(options?.mongo || {}) },
         fileTrack: { ...config.fileTrack, ...(options?.fileTrack || {}) },
         rabbitmq: { ...config.rabbitmq, ...(options?.rabbitmq || {}) },
@@ -584,14 +598,34 @@ async function initMetrics(options = {}) {
     }
 
     if (config.mongoose) {
-        config.mongoose.plugin(mongooseMetricsPlugin);
+        if (!_instrumentedMongooseInstances.has(config.mongoose)) {
+            _instrumentedMongooseInstances.add(config.mongoose);
+            config.mongoose.plugin(mongooseMetricsPlugin);
 
-        if (typeof config.mongoose.modelNames === 'function') {
-            config.mongoose.modelNames().forEach((modelName) => {
-                const schema = config.mongoose.model(modelName).schema;
-                if (schema) {
-                    schema.plugin(mongooseMetricsPlugin);
-                }
+            if (typeof config.mongoose.modelNames === 'function') {
+                config.mongoose.modelNames().forEach((modelName) => {
+                    const schema = config.mongoose.model(modelName).schema;
+                    if (schema) {
+                        schema.plugin(mongooseMetricsPlugin);
+                    }
+                });
+            }
+        }
+        if (config.mongoose.connection && !_instrumentedMongooseConnections.has(config.mongoose.connection)) {
+            _instrumentedMongooseConnections.add(config.mongoose.connection);
+            const conn = config.mongoose.connection;
+            const updateState = (state) => {
+                if (typeof state === 'number') mongooseConnectionState.set(defaultLabelValues, state);
+            };
+            updateState(conn.readyState);
+            conn.on('connected', () => updateState(1));
+            conn.on('disconnected', () => updateState(0));
+            conn.on('connecting', () => updateState(2));
+            conn.on('disconnecting', () => updateState(3));
+            conn.on('close', () => updateState(0));
+            conn.on('reconnected', () => {
+                updateState(1);
+                mongooseReconnectsTotal.inc(defaultLabelValues);
             });
         }
     } else if (config.mongo?.mongoOperationMetrics && config.mongo?.instance) {
@@ -620,13 +654,6 @@ async function initMetrics(options = {}) {
         console.error('Failed to update default labels on registry:', err);
     }
 
-    try {
-        redisConnectionState.set(sanitizeLabels(), 1);
-    } catch (err) {}
-    try {
-        rabbitmqConnectionState.set(sanitizeLabels(), 1);
-    } catch (err) {}
-
     if (config.includeSystemMetrics && !_defaultMetricsCollected) {
         try {
             collectDefaultMetrics({ register: registry, labels: defaultLabelValues });
@@ -637,7 +664,7 @@ async function initMetrics(options = {}) {
     }
 
     if (config.pushgatewayUrl) {
-        const gateway = new Pushgateway(config.pushgatewayUrl, [], registry);
+        const gateway = new Pushgateway(config.pushgatewayUrl, {}, registry);
 
         const push = () =>
             gateway
@@ -731,6 +758,7 @@ export {
     mongooseQueryErrorsTotal,
     mongooseAggregationDuration,
     mongooseReconnectsTotal,
+    mongooseConnectionState,
     mongooseMetricsPlugin,
     initMetrics,
     stopMetrics,

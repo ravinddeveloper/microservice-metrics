@@ -229,6 +229,8 @@ const CACHE_LOOKUP_COMMANDS = new Set(['get', 'mget', 'hget', 'hmget', 'hgetall'
 
 const WRAPPED = Symbol('redisWrapped');
 const EVENTS_REGISTERED = Symbol('redisEventsRegistered');
+const ORIGINALS = Symbol('redisOriginals');
+const EVENT_HANDLERS = Symbol('redisEventHandlers');
 
 const extractRedisCommand = (cmd) => {
     if (typeof cmd === 'string') {
@@ -303,7 +305,11 @@ const trackCommandFast = (command, rawArg, result, error, startTime, collectDeta
         const duration = Number(process.hrtime.bigint() - startTime) / 1e9;
         safeObserve(redisCommandDuration, commandLabels, duration);
         if (CACHE_LOOKUP_COMMANDS.has(command)) {
-            const args = Array.isArray(rawArg) ? rawArg.slice(1) : (rawArg?.args ?? []);
+            const args = Array.isArray(rawArg)
+                ? typeof rawArg[0] === 'string' && KNOWN_COMMANDS.has(rawArg[0].toLowerCase())
+                    ? rawArg.slice(1)
+                    : rawArg
+                : (rawArg?.args ?? []);
             const cacheLabels = sanitizeLabels({ key_prefix: getKeyPrefix(args) });
 
             if (error != null || !isCacheHit(result)) {
@@ -335,26 +341,28 @@ const buildSendCommandWrapper = (originalMethod, detailed, normalizedSampleRate)
         const collectDetails = detailed && (normalizedSampleRate >= 1 || Math.random() < normalizedSampleRate);
         const startTime = collectDetails ? process.hrtime.bigint() : null;
 
+        const rawArg = typeof args[0] === 'string' && args.length > 1 ? args : args[0];
+
         let result;
         try {
             result = originalMethod.apply(this, args);
         } catch (err) {
-            trackCommandFast(command, args[0], null, err, startTime, collectDetails);
+            trackCommandFast(command, rawArg, null, err, startTime, collectDetails);
             throw err;
         }
         if (result !== null && result !== undefined && typeof result.then === 'function') {
             return result.then(
                 (value) => {
-                    trackCommandFast(command, args[0], value, null, startTime, collectDetails);
+                    trackCommandFast(command, rawArg, value, null, startTime, collectDetails);
                     return value;
                 },
                 (err) => {
-                    trackCommandFast(command, args[0], null, err, startTime, collectDetails);
+                    trackCommandFast(command, rawArg, null, err, startTime, collectDetails);
                     throw err;
                 }
             );
         }
-        trackCommandFast(command, args[0], result, null, startTime, collectDetails);
+        trackCommandFast(command, rawArg, result, null, startTime, collectDetails);
         return result;
     };
 };
@@ -441,7 +449,7 @@ const wrapMulti = (target, detailed, normalizedSampleRate) => {
                     return;
                 }
                 if (Array.isArray(result)) {
-                    const commands = multi._commands;
+                    const commands = multi._commands || multi._queue;
                     for (let i = 0; i < result.length; i++) {
                         const entry = result[i];
                         const cmdErr = Array.isArray(entry) ? entry[0] : null;
@@ -519,9 +527,14 @@ const setupConnectionTracking = (client, target) => {
         } catch {}
     };
 
-    ['connect', 'ready', 'reconnecting'].forEach((ev) => eventClient.on(ev, setConnected));
-    ['end', 'close', 'error'].forEach((ev) => eventClient.on(ev, setDisconnected));
+    const connectedEvents = ['connect', 'ready', 'reconnecting'];
+    const disconnectedEvents = ['end', 'close', 'error'];
+    connectedEvents.forEach((ev) => eventClient.on(ev, setConnected));
+    disconnectedEvents.forEach((ev) => eventClient.on(ev, setDisconnected));
 
+    const handlers = { eventClient, connectedEvents, disconnectedEvents, setConnected, setDisconnected };
+    target[EVENT_HANDLERS] = handlers;
+    client[EVENT_HANDLERS] = handlers;
     target[EVENTS_REGISTERED] = true;
     client[EVENTS_REGISTERED] = true;
 
@@ -587,39 +600,54 @@ export const trackRedis = (client, options = {}) => {
         typeof client?.nodes === 'function';
 
     if (isCluster) {
-        let nodesWrapped = false;
         const wrapNodes = () => {
-            if (nodesWrapped) return;
-            nodesWrapped = true;
             try {
                 const nodes = typeof client.nodes === 'function' ? client.nodes('master') : [];
                 for (const node of nodes) {
-                    if (!node[WRAPPED]) trackRedis(node, options);
+                    if (node && !node[WRAPPED]) trackRedis(node, options);
                 }
             } catch {}
         };
 
+        setupConnectionTracking(client, target);
+
         if (client.isReady || client.status === 'ready') {
             wrapNodes();
-        } else if (typeof client.on === 'function') {
-            client.once('ready', wrapNodes);
-            client.once('connect', wrapNodes);
+        }
+        if (typeof client.on === 'function') {
+            const onReady = () => wrapNodes();
+            const onNodeAdded = (node) => {
+                if (node && !node[WRAPPED]) trackRedis(node, options);
+            };
+            client.on('ready', onReady);
+            client.on('connect', onReady);
+            client.on('+node', onNodeAdded);
+            client[ORIGINALS] = { clusterListeners: { onReady, onNodeAdded } };
         }
 
         return client;
     }
 
+    const originals = {};
     if (typeof target.sendCommand === 'function') {
+        originals.sendCommand = target.sendCommand;
         target.sendCommand = buildSendCommandWrapper(target.sendCommand.bind(target), detailed, normalizedSampleRate);
     } else if (typeof target.call === 'function') {
+        originals.call = target.call;
         target.call = buildSendCommandWrapper(target.call.bind(target), detailed, normalizedSampleRate);
     } else if (typeof target.send_command === 'function') {
+        originals.send_command = target.send_command;
         target.send_command = buildCallbackSendCommandWrapper(
             target.send_command.bind(target),
             detailed,
             normalizedSampleRate
         );
     }
+
+    if (typeof target.multi === 'function') {
+        originals.multi = target.multi;
+    }
+    target[ORIGINALS] = originals;
 
     wrapMulti(target, detailed, normalizedSampleRate);
     setupConnectionTracking(client, target);
@@ -628,13 +656,36 @@ export const trackRedis = (client, options = {}) => {
 
 export const isRedisTracked = (client) => !!(client && client[WRAPPED]);
 
+const restoreTarget = (obj) => {
+    if (!obj) return;
+    const originals = obj[ORIGINALS];
+    if (originals) {
+        if (originals.sendCommand) obj.sendCommand = originals.sendCommand;
+        if (originals.call) obj.call = originals.call;
+        if (originals.send_command) obj.send_command = originals.send_command;
+        if (originals.multi) obj.multi = originals.multi;
+        if (originals.clusterListeners && typeof obj.off === 'function') {
+            obj.off('ready', originals.clusterListeners.onReady);
+            obj.off('connect', originals.clusterListeners.onReady);
+            obj.off('+node', originals.clusterListeners.onNodeAdded);
+        }
+        delete obj[ORIGINALS];
+    }
+    const handlers = obj[EVENT_HANDLERS];
+    if (handlers && typeof handlers.eventClient?.off === 'function') {
+        handlers.connectedEvents.forEach((ev) => handlers.eventClient.off(ev, handlers.setConnected));
+        handlers.disconnectedEvents.forEach((ev) => handlers.eventClient.off(ev, handlers.setDisconnected));
+        delete obj[EVENT_HANDLERS];
+    }
+    delete obj[WRAPPED];
+    delete obj[EVENTS_REGISTERED];
+};
+
 export const untrackRedis = (client) => {
     if (!client) return;
 
-    delete client[WRAPPED];
-    delete client[EVENTS_REGISTERED];
+    restoreTarget(client);
     if (client._self) {
-        delete client._self[WRAPPED];
-        delete client._self[EVENTS_REGISTERED];
+        restoreTarget(client._self);
     }
 };

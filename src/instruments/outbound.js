@@ -15,6 +15,7 @@ let originalHttpRequest = null;
 let originalHttpGet = null;
 let originalHttpsRequest = null;
 let originalHttpsGet = null;
+let originalFetch = null;
 
 const injectTraceHeaders = (args) => {
     try {
@@ -80,7 +81,7 @@ const wrapRequest = (originalModule, isHttps = false) => {
                     }
                 } else if (urlOrOptions && typeof urlOrOptions === 'object') {
                     dependency = urlOrOptions.host || urlOrOptions.hostname || 'unknown';
-                    if (urlOrOptions.port) dependency += `:${urlOrOptions.port}`;
+                    if (urlOrOptions.port && !/:\d+$/.test(String(dependency))) dependency += `:${urlOrOptions.port}`;
                 }
 
                 // Inject correlation and W3C traceparent headers before request initialization
@@ -88,7 +89,11 @@ const wrapRequest = (originalModule, isHttps = false) => {
 
                 const req = original.apply(this, args);
 
-                const operation = req.method || (urlOrOptions && urlOrOptions.method) || 'GET';
+                const operation =
+                    req.method ||
+                    (urlOrOptions && urlOrOptions.method) ||
+                    (args[1] && typeof args[1] === 'object' && args[1].method) ||
+                    'GET';
                 const labels = { dependency, operation, ...defaultLabelValues };
                 const baseClientLabels = { host: dependency, ...defaultLabelValues };
 
@@ -97,8 +102,17 @@ const wrapRequest = (originalModule, isHttps = false) => {
                 } catch {}
 
                 let isFinished = false;
+                let errorRecorded = false;
+                const decrementActiveOnce = () => {
+                    if (!isFinished) {
+                        isFinished = true;
+                        try {
+                            httpClientActiveConnections.dec(baseClientLabels);
+                        } catch {}
+                    }
+                };
 
-                req.on('response', (res) => {
+                req.once('response', (res) => {
                     try {
                         const durationSeconds = Number(process.hrtime.bigint() - start) / 1e9;
                         dependencyRequestDuration.observe(labels, durationSeconds);
@@ -112,45 +126,34 @@ const wrapRequest = (originalModule, isHttps = false) => {
                         httpClientRequestDurationSeconds.observe(clientLabels, durationSeconds);
                     } catch {}
 
-                    if (!isFinished) {
-                        isFinished = true;
-                        try {
-                            httpClientActiveConnections.dec(baseClientLabels);
-                        } catch {}
-                    }
+                    decrementActiveOnce();
                 });
 
-                req.on('error', (err) => {
-                    try {
-                        const durationSeconds = Number(process.hrtime.bigint() - start) / 1e9;
-                        dependencyRequestDuration.observe(labels, durationSeconds);
-                        dependencyFailuresTotal.inc({
-                            ...labels,
-                            error_type: (err && (err.code || err.name)) || 'Error',
-                        });
-
-                        httpClientErrorsTotal.inc({
-                            ...baseClientLabels,
-                            error_type: (err && (err.code || err.name)) || 'Error',
-                        });
-                    } catch {}
-
-                    if (!isFinished) {
-                        isFinished = true;
+                const origEmit = req.emit;
+                req.emit = function (event, ...eventArgs) {
+                    if (event === 'error' && !errorRecorded) {
+                        errorRecorded = true;
+                        const err = eventArgs[0];
                         try {
-                            httpClientActiveConnections.dec(baseClientLabels);
-                        } catch {}
-                    }
-                });
+                            const durationSeconds = Number(process.hrtime.bigint() - start) / 1e9;
+                            dependencyRequestDuration.observe(labels, durationSeconds);
+                            dependencyFailuresTotal.inc({
+                                ...labels,
+                                error_type: (err && (err.code || err.name)) || 'Error',
+                            });
 
-                req.on('close', () => {
-                    if (!isFinished) {
-                        isFinished = true;
-                        try {
-                            httpClientActiveConnections.dec(baseClientLabels);
+                            httpClientErrorsTotal.inc({
+                                ...baseClientLabels,
+                                error_type: (err && (err.code || err.name)) || 'Error',
+                            });
                         } catch {}
+
+                        decrementActiveOnce();
                     }
-                });
+                    return origEmit.apply(this, [event, ...eventArgs]);
+                };
+
+                req.once('close', decrementActiveOnce);
 
                 return req;
             };
@@ -163,8 +166,93 @@ const wrapRequest = (originalModule, isHttps = false) => {
     }
 };
 
+const wrapFetch = () => {
+    if (typeof globalThis.fetch !== 'function' || globalThis.fetch._metricsWrapped) return;
+    originalFetch = globalThis.fetch;
+
+    const wrappedFetch = async function (input, init) {
+        const start = process.hrtime.bigint();
+        let dependency = 'unknown';
+        let operation = 'GET';
+
+        try {
+            if (typeof input === 'string' || input instanceof URL) {
+                dependency = new URL(input).host || 'unknown';
+            } else if (input && typeof input === 'object' && input.url) {
+                dependency = new URL(input.url).host || 'unknown';
+                if (input.method) operation = String(input.method).toUpperCase();
+            }
+        } catch {
+            dependency = 'unknown';
+        }
+
+        if (init && typeof init === 'object' && init.method) {
+            operation = String(init.method).toUpperCase();
+        }
+
+        let nextInit = init;
+        try {
+            const traceCtx = getTraceContext();
+            if (traceCtx && typeof globalThis.Headers === 'function') {
+                const headers = new globalThis.Headers(
+                    init?.headers || (input && typeof input === 'object' && input.headers) || undefined
+                );
+                if (traceCtx.correlationId && !headers.has('x-request-id')) {
+                    headers.set('x-request-id', traceCtx.correlationId);
+                }
+                if (traceCtx.traceId && !headers.has('traceparent')) {
+                    headers.set('traceparent', `00-${traceCtx.traceId}-${generateSpanId()}-01`);
+                }
+                nextInit = { ...(init || {}), headers };
+            }
+        } catch {
+            // Trace injection error must never block outbound fetch
+        }
+
+        const labels = { dependency, operation, ...defaultLabelValues };
+        const baseClientLabels = { host: dependency, ...defaultLabelValues };
+        try {
+            httpClientActiveConnections.inc(baseClientLabels);
+        } catch {}
+
+        try {
+            const res = await originalFetch.call(this, input, nextInit);
+            try {
+                const durationSeconds = Number(process.hrtime.bigint() - start) / 1e9;
+                dependencyRequestDuration.observe(labels, durationSeconds);
+                httpClientRequestDurationSeconds.observe(
+                    {
+                        host: dependency,
+                        method: operation,
+                        status: res?.status ? String(res.status) : 'unknown',
+                        ...defaultLabelValues,
+                    },
+                    durationSeconds
+                );
+            } catch {}
+            return res;
+        } catch (err) {
+            try {
+                const durationSeconds = Number(process.hrtime.bigint() - start) / 1e9;
+                const errorType = err?.cause?.code || err?.code || err?.name || 'Error';
+                dependencyRequestDuration.observe(labels, durationSeconds);
+                dependencyFailuresTotal.inc({ ...labels, error_type: errorType });
+                httpClientErrorsTotal.inc({ ...baseClientLabels, error_type: errorType });
+            } catch {}
+            throw err;
+        } finally {
+            try {
+                httpClientActiveConnections.dec(baseClientLabels);
+            } catch {}
+        }
+    };
+
+    wrappedFetch._metricsWrapped = true;
+    globalThis.fetch = wrappedFetch;
+};
+
 /**
- * Automatically instruments outgoing Node.js http and https client requests.
+ * Automatically instruments outgoing Node.js http, https, and global fetch() requests.
  * Records latency, active connections, status codes, and injects correlation headers.
  */
 export const trackOutboundDependencies = () => {
@@ -172,6 +260,7 @@ export const trackOutboundDependencies = () => {
         if (isTracking) return;
         wrapRequest(http, false);
         wrapRequest(https, true);
+        wrapFetch();
         isTracking = true;
     } catch (error) {
         console.error('Error tracking outbound dependencies:', error);
@@ -179,7 +268,7 @@ export const trackOutboundDependencies = () => {
 };
 
 /**
- * Restores original unpatched http and https client methods.
+ * Restores original unpatched http, https, and fetch client methods.
  * Useful when integrating with OpenTelemetry or custom HTTP interceptors.
  */
 export const untrackOutboundDependencies = () => {
@@ -188,5 +277,9 @@ export const untrackOutboundDependencies = () => {
     if (originalHttpGet) http.get = originalHttpGet;
     if (originalHttpsRequest) https.request = originalHttpsRequest;
     if (originalHttpsGet) https.get = originalHttpsGet;
+    if (originalFetch) {
+        globalThis.fetch = originalFetch;
+        originalFetch = null;
+    }
     isTracking = false;
 };

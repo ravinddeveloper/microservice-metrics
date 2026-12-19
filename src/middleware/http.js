@@ -18,6 +18,7 @@ import {
     defaultLabelValues,
 } from '../metrics.js';
 import { incrementActive, decrementActive, recordLatency } from './runtimeState.js';
+import { isP95LatencyEnabled } from './backPressure.js';
 import { normalizePath } from '../utils/path.js';
 
 const getGraphQLRootField = (req) => {
@@ -44,6 +45,20 @@ const getGraphQLRootField = (req) => {
     } catch {
         return null;
     }
+};
+
+const hasParameterizedAllowlist = () => config.endpointAllowlist.some((entry) => entry.includes('/:'));
+
+const shouldTrackStart = (method, endpoint) => {
+    const key = `${method.toUpperCase()}:${endpoint}`;
+
+    if (config.endpointDenylist.length > 0 && config.endpointDenylist.includes(key)) {
+        return false;
+    }
+    if (config.endpointAllowlist.length > 0 && !hasParameterizedAllowlist() && !config.endpointAllowlist.includes(key)) {
+        return false;
+    }
+    return true;
 };
 
 const shouldTrack = (method, endpoint) => {
@@ -82,11 +97,6 @@ const resolveEndpoint = (req) => {
         const rootField = getGraphQLRootField(req);
         if (rootField) {
             endpoint = `${endpoint}:${rootField}`;
-        } else {
-            const operationName = req.body?.operationName || req.query?.operationName;
-            if (operationName) {
-                endpoint = `${endpoint}:${operationName}`;
-            }
         }
     }
 
@@ -110,11 +120,9 @@ const metricsMiddleware = (options = {}) => {
             const method = req.method || 'GET';
             const startTime = process.hrtime.bigint();
             const startEndpoint = typeof routeResolver === 'function' ? routeResolver(req) : resolveEndpoint(req);
-            const trackedInFlight = shouldTrack(method, startEndpoint);
+            const trackedInFlight = shouldTrackStart(method, startEndpoint);
             let inFlightDecremented = false;
             let activeDecremented = false;
-
-            incrementActive();
 
             const socket = req.socket;
             if (config.trackNetworkMetrics && socket && !socket._metricsTracked) {
@@ -146,7 +154,7 @@ const metricsMiddleware = (options = {}) => {
 
             res.on('finish', () => {
                 try {
-                    if (!activeDecremented) {
+                    if (trackedInFlight && !activeDecremented) {
                         activeDecremented = true;
                         decrementActive();
                     }
@@ -162,7 +170,7 @@ const metricsMiddleware = (options = {}) => {
                     if (res.statusCode === 404 && !isMatchedRoute && !track404) return;
 
                     const durationSeconds = Number(process.hrtime.bigint() - startTime) / 1e9;
-                    if (config.backPressure?.p95LatencyEnabled) {
+                    if (config.backPressure?.p95LatencyEnabled || isP95LatencyEnabled()) {
                         recordLatency(durationSeconds * 1000);
                     }
                     const status = String(res.statusCode);
@@ -210,7 +218,7 @@ const metricsMiddleware = (options = {}) => {
             });
 
             res.on('close', () => {
-                if (!activeDecremented) {
+                if (trackedInFlight && !activeDecremented) {
                     activeDecremented = true;
                     decrementActive();
                 }
@@ -221,6 +229,7 @@ const metricsMiddleware = (options = {}) => {
             });
 
             if (trackedInFlight) {
+                incrementActive();
                 httpRequestsInFlight.inc({ method, ...defaultLabelValues });
             }
         } catch (error) {

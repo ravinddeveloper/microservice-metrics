@@ -1,18 +1,48 @@
 import v8 from 'v8';
 import os from 'os';
+import fs from 'fs';
 import { performance } from 'node:perf_hooks';
 
-const MAX_SAMPLES = Number(
-    (process.env.BACKPRESSURE_MAX_SAMPLES ||
+const parsePositiveInt = (raw, fallback) => {
+    const parsed = parseInt(raw, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+};
+
+const getEffectiveCpuCount = () => {
+    const hostCpus = os.cpus().length || 1;
+    try {
+        // cgroup v2: "quota period" or "max period"
+        const cpuMax = fs.readFileSync('/sys/fs/cgroup/cpu.max', 'utf8').trim().split(/\s+/);
+        if (cpuMax[0] && cpuMax[0] !== 'max') {
+            const quota = Number(cpuMax[0]);
+            const period = Number(cpuMax[1]);
+            if (quota > 0 && period > 0) {
+                return Math.min(hostCpus, quota / period);
+            }
+        }
+    } catch {}
+    try {
+        // cgroup v1
+        const quota = Number(fs.readFileSync('/sys/fs/cgroup/cpu/cpu.cfs_quota_us', 'utf8').trim());
+        const period = Number(fs.readFileSync('/sys/fs/cgroup/cpu/cpu.cfs_period_us', 'utf8').trim());
+        if (quota > 0 && period > 0) {
+            return Math.min(hostCpus, quota / period);
+        }
+    } catch {}
+    return hostCpus;
+};
+
+const MAX_SAMPLES = parsePositiveInt(
+    process.env.BACKPRESSURE_MAX_SAMPLES ||
         process.env.METRICS_BACKPRESSURE_MAX_SAMPLES ||
-        process.env['METRICS.BACKPRESSURE.MAX_SAMPLES']) ??
-        1000
+        process.env['METRICS.BACKPRESSURE.MAX_SAMPLES'],
+    1000
 );
-const RESET_WINDOW_MS = Number(
-    (process.env.BACKPRESSURE_RESET_WINDOW_MS ||
+const RESET_WINDOW_MS = parsePositiveInt(
+    process.env.BACKPRESSURE_RESET_WINDOW_MS ||
         process.env.METRICS_BACKPRESSURE_RESET_WINDOW_MS ||
-        process.env['METRICS.BACKPRESSURE.RESET_WINDOW_MS']) ??
-        300_000
+        process.env['METRICS.BACKPRESSURE.RESET_WINDOW_MS'],
+    300_000
 );
 const CPU_EMA_ALPHA = 0.35;
 
@@ -25,7 +55,7 @@ let sampleCount = 0;
 
 let _cpuUsagePrev = process.cpuUsage();
 let _cpuTimePrev = process.hrtime.bigint();
-const _numCpus = os.cpus().length || 1;
+const _numCpus = getEffectiveCpuCount();
 let _smoothedCpu = 0;
 let _cpuInitialized = false;
 

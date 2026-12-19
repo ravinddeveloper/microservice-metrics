@@ -9,7 +9,7 @@ function getTimeoutMs() {
             process.env['METRICS.REQUEST_TIMEOUT_MS'],
         10
     );
-    return isNaN(val) ? config.requestTimeout.timeoutMs : val;
+    return Number.isFinite(val) && val > 0 ? val : config.requestTimeout.timeoutMs;
 }
 
 function getHeadersTimeoutMs() {
@@ -19,7 +19,7 @@ function getHeadersTimeoutMs() {
             process.env['METRICS.HEADERS_TIMEOUT_MS'],
         10
     );
-    return isNaN(val) ? config.requestTimeout.headersTimeoutMs : val;
+    return Number.isFinite(val) && val > 0 ? val : config.requestTimeout.headersTimeoutMs;
 }
 
 /**
@@ -31,6 +31,11 @@ export function requestTimeoutMiddleware(req, res, next) {
         if (typeof next === 'function') return next();
         return;
     }
+    if (req._timeoutMiddlewareApplied) {
+        if (typeof next === 'function') return next();
+        return;
+    }
+    req._timeoutMiddlewareApplied = true;
 
     const start = process.hrtime.bigint();
     const timeoutMs = getTimeoutMs();
@@ -49,12 +54,14 @@ export function requestTimeoutMiddleware(req, res, next) {
 
     if (originalIpGetter) {
         Object.defineProperty(req, 'ip', {
+            configurable: true,
             get: function () {
                 return originalIpGetter.call(this) || cachedIp;
             },
         });
     } else {
         Object.defineProperty(req, 'ip', {
+            configurable: true,
             get: () => cachedIp,
         });
     }
@@ -75,22 +82,35 @@ export function requestTimeoutMiddleware(req, res, next) {
         };
     }
 
-    const onClose = () => disconnectController.abort(new Error('Client disconnected'));
+    const onClose = () => {
+        if (!res.writableEnded) {
+            disconnectController.abort(new Error('Client disconnected'));
+        }
+    };
     const onFinish = () => disconnectController.abort();
 
-    req.once?.('close', onClose);
+    res.once?.('close', onClose);
     res.once?.('finish', onFinish);
 
-    req.signal = combined;
+    try {
+        Object.defineProperty(req, 'signal', {
+            value: combined,
+            configurable: true,
+            enumerable: true,
+            writable: true,
+        });
+    } catch {
+        // IncomingMessage.signal may be non-configurable in newer Node.js versions
+    }
     req.abortController = { signal: combined };
 
     combined.addEventListener(
         'abort',
         () => {
-            req.off?.('close', onClose);
+            res.off?.('close', onClose);
             res.off?.('finish', onFinish);
 
-            if (!res.headersSent) {
+            if (!res.headersSent && !res.writableEnded && !res.destroyed) {
                 const reason = combined.reason;
                 const isTimeout =
                     reason?.name === 'TimeoutError' ||

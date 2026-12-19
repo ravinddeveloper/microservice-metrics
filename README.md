@@ -56,6 +56,7 @@ Works out of the box with **Express**, **Fastify**, **NestJS**, **Koa**, and **n
 - [Prometheus Metrics Reference](#prometheus-metrics-reference)
 - [Performance Benchmarks](#performance-benchmarks)
 - [Verification & Quality Checks](#verification--quality-checks)
+- [What's New in v0.0.3](#whats-new-in-v003)
 - [License](#license)
 
 ---
@@ -63,11 +64,11 @@ Works out of the box with **Express**, **Fastify**, **NestJS**, **Koa**, and **n
 ## Installation
 
 ```bash
-npm install microservice-metrics prom-client
+npm install microservice-metrics
 ```
 
 > [!NOTE]
-> `prom-client` is declared as a peer dependency, ensuring your application retains full control over the exact Prometheus client version deployed in your runtime.
+> `prom-client` (`15.1.0`) is bundled as a direct dependency — no extra install required. Web frameworks (`express`, `fastify`, `koa`), `graphql`, and `mongoose` are optional peer dependencies.
 
 ---
 
@@ -589,9 +590,9 @@ Emits the following metrics automatically:
 
 #### Transparent Outbound HTTP Client Patching
 
-Set `trackOutbound: true` during initialization (`initMetrics({ trackOutbound: true })`) to transparently instrument all outgoing `http.request` and `https.request` calls (including calls via `fetch`, `axios`, `got`, and `undici`).
+Set `trackOutbound: true` during initialization (`initMetrics({ trackOutbound: true })`) to transparently instrument all outgoing `http.request`, `https.request`, and global `fetch()` (`undici`) calls — including W3C `traceparent` and `x-request-id` header propagation.
 
-To safely unpatch outbound interceptors at any point:
+To safely unpatch outbound interceptors (including `globalThis.fetch`) at any point:
 
 ```javascript
 import { untrackOutboundDependencies } from 'microservice-metrics';
@@ -798,14 +799,35 @@ Initialize observability settings via `initMetrics(options)`. Configuration can 
 
 ### System Saturation & Back-Pressure
 
-| Metric Name                  | Type  | Key Labels     | Description                                           |
-| ---------------------------- | ----- | -------------- | ----------------------------------------------------- |
-| `back_pressure_overloaded`   | Gauge | default labels | `1` when load shedding is active, `0` otherwise       |
-| `back_pressure_cpu_percent`  | Gauge | default labels | EMA-smoothed process CPU utilization percentage       |
-| `back_pressure_heap_percent` | Gauge | default labels | Current V8 heap memory utilization percentage         |
-| `storage_usage_bytes`        | Gauge | default labels | Current disk storage usage in bytes                   |
-| `metrics_payload_size_bytes` | Gauge | default labels | Byte size of the generated Prometheus exposition text |
-| `app_uptime_seconds`         | Gauge | default labels | Continuous Node.js process uptime in seconds          |
+| Metric Name                              | Type      | Key Labels     | Description                                                                   |
+| ---------------------------------------- | --------- | -------------- | ----------------------------------------------------------------------------- |
+| `back_pressure_overloaded`               | Gauge     | default labels | `1` when load shedding is active, `0` otherwise                               |
+| `back_pressure_reason`                   | Gauge     | `reason`       | `1` for the currently active breach reason (`BP_01_H`–`BP_06_P95`)            |
+| `back_pressure_rejections_total`         | Counter   | `reason`       | Live count of HTTP `429` rejections during active overload                    |
+| `back_pressure_triggers_total`           | Counter   | `reason`       | Increments when entering overload or switching breach reason                  |
+| `back_pressure_episode_duration_seconds` | Histogram | default labels | Duration of completed overload episodes                                       |
+| `back_pressure_cpu_percent`              | Gauge     | default labels | EMA-smoothed process CPU utilization % (cgroup v1/v2 quota-aware)             |
+| `back_pressure_heap_percent`             | Gauge     | default labels | Current V8 heap memory utilization percentage                                 |
+| `container_cpu_throttled_total`          | Counter   | default labels | cgroup v2 `cpu.stat` `nr_throttled` delta counter                             |
+| `container_cpu_throttled_seconds_total`  | Counter   | default labels | cgroup v2 `cpu.stat` `throttled_usec` delta counter in seconds                |
+| `nodejs_gc_duration_seconds`             | Histogram | `kind`         | Node.js GC pause duration (`minor`, `major`, `incremental`, `weakcb`)         |
+| `nodejs_active_resources`                | Gauge     | `type`         | Active Node.js event-loop resources from `process.getActiveResourcesInfo()`   |
+| `storage_usage_bytes`                    | Gauge     | default labels | Current disk storage usage in bytes (`LOGS_STORAGE_PATH`)                     |
+| `metrics_payload_size_bytes`             | Gauge     | default labels | Byte size of the generated Prometheus exposition text                         |
+| `metrics_scrape_duration_seconds`        | Histogram | default labels | Duration of `/metrics` scrape serialization                                   |
+| `metrics_scrape_errors_total`            | Counter   | default labels | Errors thrown while generating `/metrics`                                     |
+| `app_uptime_seconds`                     | Gauge     | default labels | Continuous Node.js process uptime in seconds                                  |
+
+### Readiness, Datastores & Messaging
+
+| Metric Name                           | Type      | Key Labels                     | Description                                                                   |
+| ------------------------------------- | --------- | ------------------------------ | ----------------------------------------------------------------------------- |
+| `readiness_check_status`              | Gauge     | `name`                         | Latest readiness check status (`1` = ready, `0` = failing)                    |
+| `readiness_check_duration_seconds`    | Histogram | `name`                         | Readiness check execution duration                                            |
+| `mongoose_connection_state`           | Gauge     | default labels                 | Mongoose `readyState` (`0` disconnected, `1` connected, `2` connecting, `3` disconnecting) |
+| `mongoose_slow_query_duration_seconds`| Gauge     | `rank`, `collection`, `operation`, `query` | Top slowest queries (shape-sanitized, PII-free)                   |
+| `redis_connection_errors_total`       | Counter   | `error_type`, `command`        | Redis command & connection errors (now includes `command` label)              |
+| `rabbitmq_active_consumers`           | Gauge     | `queue`                        | Active consumer registrations (decremented cleanly on channel close)          |
 
 ### Resilience & Circuit Breakers
 
@@ -846,7 +868,7 @@ npx tsc --noEmit
 npm run lint
 
 # Verify Prettier code formatting
-npm run format:check
+npm run format
 
 # Execute performance benchmarks
 npm run bench
@@ -854,6 +876,24 @@ npm run bench
 # Compile dual ESM and CommonJS distributables
 npm run build
 ```
+
+---
+
+## What's New in v0.0.3
+
+See [CHANGELOG.md](CHANGELOG.md) for the complete release history.
+
+### Highlights & Production Fixes
+- **Request Timeout (`timeout.js`)**: Fixed false HTTP `499` aborts on normal POST/PUT bodies (`res.once('close')` guarded by `!res.writableEnded`), fixed Node 24 `TypeError` on getter-only `req.signal`, added re-entry guard, and validated positive timeout env vars.
+- **Circuit Breaker (`circuitBreaker.js`)**: Fixed `halfOpen` `EOPENBREAKER` returning `undefined`, tripped breaker on HTTP `5xx` responses, fixed `args[1]` method/path resolution, fixed `host:port:port`, reset `circuit_breaker_open` on eviction, and preserved caller unhandled-error semantics.
+- **Outbound HTTP & `fetch()` (`outbound.js`)**: Added native global `fetch()` (`undici`) instrumentation with W3C trace/correlation header injection and clean restoration in `untrackOutboundDependencies()`, fixed double-port formatting, and intercepted `req.emit('error')` with deduplication.
+- **Redis (`redis.js`, `metrics.js`)**: Added `'command'` label to `redis_connection_errors_total` (fixes silently dropped error metrics), fixed `ioredis` `call()` `key_prefix` extraction, added `multi._queue` pipeline support, cluster tracking with `+node`, and full restoration in `untrackRedis()`.
+- **RabbitMQ (`rabbitmq.js`)**: Preserved `ConfirmChannel` callbacks on `publish()` / `sendToQueue()`, fixed `rabbitmq_active_consumers` decrement on channel close, added null-safe error guards, and intercepted `emit('error')`.
+- **Mongoose (`mongoose.js`, `metrics.js`)**: Added PII-free `sanitizeQueryShape()` for slow-query labels, fixed concurrent `insertMany` timing race via FIFO `WeakMap`, added `mongoose_connection_state` gauge & export, recorded duration for failed queries, and guarded duplicate plugin/listener registration.
+- **Backpressure & Runtime State (`backPressure.js`, `runtimeState.js`)**: Added live `back_pressure_rejections_total`, `back_pressure_triggers_total`, `back_pressure_reason`, `back_pressure_episode_duration_seconds`, and cgroup v2 CPU throttling counters; baselined `memory.events` on first read; added `total_inactive_file` fallback; validated positive `MAX_SAMPLES` / `RESET_WINDOW_MS`; and added cgroup v1/v2 CPU quota detection.
+- **Readiness, Metrics Handler & Security (`readiness.js`, `metricsHandler.js`, `framework.js`)**: Added `readiness_check_status`, `readiness_check_duration_seconds`, `metrics_scrape_duration_seconds`, and `metrics_scrape_errors_total`; preserved live state gauges during resets; hardened `getClientIp()` against spoofed leftmost `X-Forwarded-For` headers.
+- **Perf Hooks, Debugging & VM Monitor (`perfHooks.js`, `debugging.js`, `vmMonitor.js`)**: Added `nodejs_gc_duration_seconds` and `nodejs_active_resources`, replaced raw rejection strings with safe low-cardinality `classifyReason()` (null-proto safe), and made directory size scanning symlink/loop-safe and overlap-guarded.
+- **HTTP Middleware (`http.js`)**: Removed unsanitized GraphQL `operationName` fallback, aligned active-request tracking with `trackedInFlight`, moved increments after listener registration, supported parameterized allowlists at request start, and wired `isP95LatencyEnabled()`.
 
 ---
 

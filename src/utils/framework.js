@@ -146,14 +146,24 @@ export function getClientIp(reqOrCtx, trustProxy = false) {
     }
 
     const req = reqOrCtx;
-    if (trustProxy && req.headers) {
-        const forwarded = req.headers['x-forwarded-for'];
-        if (typeof forwarded === 'string' && forwarded.length > 0) {
-            return forwarded.split(',')[0].trim();
+    const socketAddr = req.socket?.remoteAddress || '';
+    if (trustProxy) {
+        if (req.ip && req.ip !== socketAddr) {
+            return req.ip;
+        }
+        const forwarded = req.headers?.['x-forwarded-for'];
+        if (typeof forwarded === 'string' && forwarded.trim()) {
+            const parts = forwarded
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean);
+            if (parts.length > 0) {
+                return parts[parts.length - 1];
+            }
         }
     }
 
-    return req.ip || req.socket?.remoteAddress || req.connection?.remoteAddress || '';
+    return req.ip || socketAddr;
 }
 
 /**

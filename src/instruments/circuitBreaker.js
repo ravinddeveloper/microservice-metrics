@@ -19,7 +19,7 @@ let origHttpsG = null;
 
 const DYNAMIC_SEGMENT = /\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9]+)(?=\/|$)/gi;
 
-function resolveRoute(method, urlOrOptions) {
+function resolveRoute(method, urlOrOptions, secondArg) {
     let host = 'unknown';
     let pathname = '';
 
@@ -31,9 +31,20 @@ function resolveRoute(method, urlOrOptions) {
         } catch {
             host = String(urlOrOptions);
         }
+        if (secondArg && typeof secondArg === 'object') {
+            if (secondArg.host || secondArg.hostname) {
+                host = secondArg.host || secondArg.hostname;
+                if (secondArg.port && !/:\d+$/.test(String(host))) host += `:${secondArg.port}`;
+            }
+            if (secondArg.path || secondArg.pathname) {
+                pathname = secondArg.path || secondArg.pathname;
+                const qIdx = pathname.indexOf('?');
+                if (qIdx !== -1) pathname = pathname.slice(0, qIdx);
+            }
+        }
     } else if (urlOrOptions && typeof urlOrOptions === 'object') {
         host = urlOrOptions.host || urlOrOptions.hostname || 'unknown';
-        if (urlOrOptions.port) host += `:${urlOrOptions.port}`;
+        if (urlOrOptions.port && !/:\d+$/.test(String(host))) host += `:${urlOrOptions.port}`;
         pathname = urlOrOptions.path || urlOrOptions.pathname || '';
         const qIdx = pathname.indexOf('?');
         if (qIdx !== -1) pathname = pathname.slice(0, qIdx);
@@ -69,6 +80,7 @@ function getBreaker(route) {
         const evicted = breakerRegistry.get(oldest);
         evicted.removeAllListeners();
         evicted.shutdown();
+        circuitBreakerOpenGauge.set({ route: oldest.replace(/^manual:/, ''), ...defaultLabelValues }, 0);
         breakerRegistry.delete(oldest);
     }
 
@@ -100,15 +112,22 @@ function patchModule(originalModule, isHttps = false) {
 
         const wrap = (original) => {
             return function (...args) {
-                const rawMethod = (typeof args[0] === 'object' && args[0]?.method) || 'GET';
-                const { route } = resolveRoute(rawMethod, args[0]);
+                const rawMethod =
+                    (args[0] && typeof args[0] === 'object' && args[0].method) ||
+                    (args[1] && typeof args[1] === 'object' && args[1].method) ||
+                    'GET';
+                const { route } = resolveRoute(rawMethod, args[0], args[1]);
                 const breaker = getBreaker(route);
 
-                if (breaker.opened) {
+                const rejectRequest = () => {
                     circuitBreakerRejectionsTotal.inc({ route, ...defaultLabelValues });
                     const dummy = original.apply(this, args);
                     dummy.destroy(new Error(`Circuit open: ${route}`));
                     return dummy;
+                };
+
+                if (breaker.opened) {
+                    return rejectRequest();
                 }
 
                 let req;
@@ -116,11 +135,33 @@ function patchModule(originalModule, isHttps = false) {
                     .fire(() => {
                         req = original.apply(this, args);
                         return new Promise((resolve, reject) => {
-                            req.once('response', resolve);
-                            req.once('error', reject);
+                            let settled = false;
+                            const settle = (fn, val) => {
+                                if (settled) return;
+                                settled = true;
+                                fn(val);
+                            };
+                            req.once('response', (res) => {
+                                if (res && res.statusCode >= 500) {
+                                    settle(reject, new Error(`HTTP ${res.statusCode}`));
+                                } else {
+                                    settle(resolve, res);
+                                }
+                            });
+                            const origEmit = req.emit;
+                            req.emit = function (event, ...eventArgs) {
+                                if (event === 'error') {
+                                    settle(reject, eventArgs[0]);
+                                }
+                                return origEmit.apply(this, [event, ...eventArgs]);
+                            };
                         });
                     })
                     .catch(() => {});
+
+                if (!req) {
+                    return rejectRequest();
+                }
 
                 return req;
             };
@@ -185,6 +226,7 @@ export const createCircuitBreaker = (name, options = {}) => {
         const evicted = breakerRegistry.get(oldest);
         evicted.removeAllListeners();
         evicted.shutdown();
+        circuitBreakerOpenGauge.set({ route: oldest.replace(/^manual:/, ''), ...defaultLabelValues }, 0);
         breakerRegistry.delete(oldest);
     }
     breakerRegistry.set(`manual:${name}`, breaker);

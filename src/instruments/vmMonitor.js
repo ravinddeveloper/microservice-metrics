@@ -31,30 +31,56 @@ const getCpuUsagePerCore = (sampleMs = 500) =>
         }, sampleMs);
     });
 
-const getAllFilesInDirectory = async (directory) => {
-    const dirents = await fs.promises.readdir(directory, { withFileTypes: true });
-    const results = await Promise.all(
-        dirents.map(async (dirent) => {
-            const res = path.resolve(directory, dirent.name);
-            return dirent.isDirectory() ? getAllFilesInDirectory(res) : { size: (await fs.promises.stat(res)).size };
-        })
-    );
-    return results.flat();
+const getDirectorySize = async (directory, visited = new Set()) => {
+    let real;
+    try {
+        real = await fs.promises.realpath(directory);
+    } catch {
+        return 0;
+    }
+    if (visited.has(real)) return 0;
+    visited.add(real);
+
+    let dirents;
+    try {
+        dirents = await fs.promises.readdir(directory, { withFileTypes: true });
+    } catch {
+        return 0;
+    }
+
+    let total = 0;
+    for (const dirent of dirents) {
+        if (dirent.isSymbolicLink()) continue;
+        const res = path.resolve(directory, dirent.name);
+        if (dirent.isDirectory()) {
+            total += await getDirectorySize(res, visited);
+        } else {
+            try {
+                total += (await fs.promises.lstat(res)).size;
+            } catch {
+                // Ignore files rotated/deleted mid-scan
+            }
+        }
+    }
+    return total;
 };
 
 const getStorageUsage = async () => {
     const dir = process.env.LOGS_STORAGE_PATH;
     if (!dir) return 0;
     try {
-        const files = await getAllFilesInDirectory(dir);
-        return files.reduce((acc, f) => acc + f.size, 0);
+        return await getDirectorySize(dir);
     } catch (err) {
         console.error('vmMonitor/getStorageUsage', err.message);
         return 0;
     }
 };
 
+let _running = false;
+
 const monitorVM = async () => {
+    if (_running) return;
+    _running = true;
     try {
         const labels = defaultLabelValues;
 
@@ -68,6 +94,8 @@ const monitorVM = async () => {
         vmStorageUsageBytes.set(labels, storageBytes);
     } catch (err) {
         console.error('vmMonitor/error', err.message);
+    } finally {
+        _running = false;
     }
 };
 
@@ -75,8 +103,15 @@ let _timer = null;
 
 export const initVmMonitoring = (intervalSeconds) => {
     if (_timer) return;
-    const ms = (parseInt(intervalSeconds) || parseInt(process.env.VM_MONITORING_TIME_INTERVAL_SECONDS) || 10) * 1000;
-    _timer = setInterval(monitorVM, ms);
+    const parsedArg = parseInt(intervalSeconds, 10);
+    const parsedEnv = parseInt(process.env.VM_MONITORING_TIME_INTERVAL_SECONDS, 10);
+    const seconds =
+        Number.isFinite(parsedArg) && parsedArg > 0
+            ? parsedArg
+            : Number.isFinite(parsedEnv) && parsedEnv > 0
+              ? parsedEnv
+              : 10;
+    _timer = setInterval(monitorVM, seconds * 1000);
     if (_timer.unref) _timer.unref();
 };
 
