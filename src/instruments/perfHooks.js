@@ -40,7 +40,7 @@ const startupLoopStart = new Gauge({
 });
 
 const gcDurationHistogram = new Histogram({
-    name: 'nodejs_gc_duration_seconds',
+    name: 'nodejs_gc_duration_second',
     help: 'Duration of Node.js garbage collection pauses in seconds',
     labelNames: ['kind'],
     buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2],
@@ -48,7 +48,7 @@ const gcDurationHistogram = new Histogram({
 });
 
 const activeResourcesGauge = new Gauge({
-    name: 'nodejs_active_resources',
+    name: 'nodejs_active_resource',
     help: 'Number of active Node.js resources keeping the event loop alive, grouped by type',
     labelNames: ['type'],
     registers: [],
